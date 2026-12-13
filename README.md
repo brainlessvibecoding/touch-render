@@ -20,6 +20,11 @@ sudo make install
 Run `mupdf-touch FILE.pdf`; it opens fullscreen. Swipe left/right, tap the left/right third, or use
 Left/Right/PageUp/PageDown to turn pages; pinch (or `+`/`-`) zooms; Escape closes.
 
+## CI
+
+The workflow builds the binary in an `alpine:3.25` container under `docker run --platform linux/arm/v7` (QEMU), so the
+artifact is armv7 rather than the runner's x86_64.
+
 ## Measured
 
 On the Nokia C01 Plus, headless 720x1440, the 598-page JPX/JBIG2 scan `Licevoy svod. Bibl ist. 1.pdf`:
