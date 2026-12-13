@@ -1,0 +1,14 @@
+name: build
+on: [push, pull_request]
+jobs:
+  alpine:
+    runs-on: ubuntu-latest
+    container: alpine:3.25
+    steps:
+      - uses: actions/checkout@v4
+      - run: apk add --no-cache build-base gtk4.0-dev mupdf-dev pkgconf
+      - run: make
+      - uses: actions/upload-artifact@v4
+        with:
+          name: c01-pdf-touch-armv7
+          path: c01-pdf-touch

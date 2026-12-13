@@ -1,0 +1,286 @@
+// c01-pdf-touch: a fullscreen GTK4 touch viewer over the MuPDF renderer.
+// MuPDF decodes/render a page into an RGBA pixmap; GTK4 gets it as a GdkTexture. One worker thread owns the MuPDF
+// context, so the UI never blocks on a page; the next and previous pages are prefetched and a small texture cache
+// keeps the recent ones. Swipe, tap left/right, and Left/Right/PageUp/PageDown turn pages; Escape closes.
+#include <gtk/gtk.h>
+#include <mupdf/fitz.h>
+#include <mupdf/pdf.h>
+
+#define CACHE_KEEP 8
+
+typedef struct {
+    GtkApplication *app;
+    GtkWidget *window, *picture, *label;
+    char *path;
+    fz_context *ctx;
+    fz_document *doc;
+    int pages;
+    int page;
+    GAsyncQueue *queue;
+    gboolean *pending;
+    GdkTexture **cache;
+    GQueue cache_order;
+    GMutex lock;
+} Viewer;
+
+typedef struct {
+    Viewer *v;
+    int page;
+} Job;
+
+static void show_page(Viewer *v, int page);
+
+static GdkTexture *render_page(Viewer *v, int page) {
+    fz_page *p = fz_load_page(v->ctx, v->doc, page - 1);
+    if (!p)
+        return NULL;
+    fz_rect b = fz_bound_page(v->ctx, p);
+    int widget_width = gtk_widget_get_width(v->picture);
+    if (widget_width <= 0)
+        widget_width = 720;
+    int scale_factor = gtk_widget_get_scale_factor(v->picture);
+    if (scale_factor <= 0)
+        scale_factor = 1;
+    float target = (float)widget_width * scale_factor;
+    float source = b.x1 - b.x0;
+    float scale = source > 0 ? target / source : 1.0f;
+    fz_matrix ctm = fz_scale(scale, scale);
+    fz_pixmap *pix = fz_new_pixmap_from_page(v->ctx, p, ctm, fz_device_rgb(v->ctx), 1);
+    GdkTexture *texture = NULL;
+    if (pix && fz_pixmap_components(v->ctx, pix) == 4) {
+        int w = fz_pixmap_width(v->ctx, pix);
+        int h = fz_pixmap_height(v->ctx, pix);
+        int stride = fz_pixmap_stride(v->ctx, pix);
+        GBytes *bytes = g_bytes_new(fz_pixmap_samples(v->ctx, pix), (gsize)stride * h);
+        texture = gdk_memory_texture_new(w, h, GDK_MEMORY_R8G8B8A8, bytes, stride);
+        g_bytes_unref(bytes);
+    }
+    if (pix)
+        fz_drop_pixmap(v->ctx, pix);
+    fz_drop_page(v->ctx, p);
+    return texture;
+}
+
+// A job that carries its texture; kept separate so the idle callback does not confuse an int and a pointer.
+typedef struct {
+    Viewer *v;
+    int page;
+    GdkTexture *texture;
+} Done;
+
+static gboolean page_ready(gpointer data) {
+    Done *d = data;
+    Viewer *v = d->v;
+    int idx = d->page - 1;
+    if (idx >= 0 && idx < v->pages) {
+        g_mutex_lock(&v->lock);
+        v->pending[idx] = FALSE;
+        g_mutex_unlock(&v->lock);
+        if (d->texture) {
+            if (v->cache[idx])
+                g_object_unref(v->cache[idx]);
+            v->cache[idx] = d->texture;
+            g_queue_push_tail(&v->cache_order, GINT_TO_POINTER(d->page));
+            while (g_queue_get_length(&v->cache_order) > CACHE_KEEP) {
+                int old = GPOINTER_TO_INT(g_queue_pop_head(&v->cache_order));
+                if (old != d->page && old >= 1 && old <= v->pages && v->cache[old - 1]) {
+                    g_object_unref(v->cache[old - 1]);
+                    v->cache[old - 1] = NULL;
+                }
+            }
+            if (d->page == v->page)
+                gtk_picture_set_paintable(GTK_PICTURE(v->picture), GDK_PAINTABLE(d->texture));
+        }
+    } else if (d->texture) {
+        g_object_unref(d->texture);
+    }
+    if (d->page == v->page)
+        gtk_label_set_text(GTK_LABEL(v->label), g_strdup_printf("%d / %d", v->page, v->pages));
+    g_free(d);
+    return G_SOURCE_REMOVE;
+}
+
+static gpointer worker(gpointer data) {
+    Viewer *v = data;
+    for (;;) {
+        Job *job = g_async_queue_pop(v->queue);
+        if (!job)
+            break;
+        Done *d = g_new0(Done, 1);
+        d->v = v;
+        d->page = job->page;
+        d->texture = render_page(v, job->page);
+        g_free(job);
+        g_idle_add(page_ready, d);
+    }
+    return NULL;
+}
+
+static void start_page(Viewer *v, int page) {
+    if (page < 1 || page > v->pages)
+        return;
+    g_mutex_lock(&v->lock);
+    if (v->pending[page - 1]) {
+        g_mutex_unlock(&v->lock);
+        return;
+    }
+    v->pending[page - 1] = TRUE;
+    g_mutex_unlock(&v->lock);
+    Job *job = g_new0(Job, 1);
+    job->v = v;
+    job->page = page;
+    g_async_queue_push(v->queue, job);
+}
+
+static void show_page(Viewer *v, int page) {
+    if (page < 1)
+        page = 1;
+    if (page > v->pages)
+        page = v->pages;
+    v->page = page;
+    GdkTexture *cached = v->cache[page - 1];
+    gtk_picture_set_paintable(GTK_PICTURE(v->picture), cached ? GDK_PAINTABLE(cached) : NULL);
+    gtk_label_set_text(GTK_LABEL(v->label), g_strdup_printf("%d / %d", page, v->pages));
+    start_page(v, page);
+    start_page(v, page + 1);
+    if (page > 1)
+        start_page(v, page - 1);
+}
+
+static void on_swipe(GtkGestureSwipe *g, double vx, double vy, gpointer data) {
+    Viewer *v = data;
+    if (ABS(vx) < 180 || ABS(vx) < ABS(vy))
+        return;
+    show_page(v, v->page + (vx < 0 ? 1 : -1));
+}
+
+static void on_click(GtkGestureClick *g, int n, double x, double y, gpointer data) {
+    Viewer *v = data;
+    int width = gtk_widget_get_width(v->picture);
+    if (x < width * 0.33)
+        show_page(v, v->page - 1);
+    else if (x > width * 0.67)
+        show_page(v, v->page + 1);
+}
+
+static gboolean on_key(GtkEventControllerKey *c, guint keyval, guint keycode, GdkModifierType state, gpointer data) {
+    Viewer *v = data;
+    const char *name = gdk_keyval_name(keyval);
+    if (!name)
+        return FALSE;
+    if (!g_strcmp0(name, "Right") || !g_strcmp0(name, "Page_Down") || !g_strcmp0(name, "space")) {
+        show_page(v, v->page + 1);
+        return TRUE;
+    }
+    if (!g_strcmp0(name, "Left") || !g_strcmp0(name, "Page_Up") || !g_strcmp0(name, "BackSpace")) {
+        show_page(v, v->page - 1);
+        return TRUE;
+    }
+    if (!g_strcmp0(name, "Escape")) {
+        gtk_window_close(GTK_WINDOW(v->window));
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static void free_viewer(gpointer data) {
+    Viewer *v = data;
+    if (!v)
+        return;
+    if (v->queue)
+        g_async_queue_push(v->queue, NULL);
+    if (v->cache) {
+        for (int i = 0; i < v->pages; i++)
+            if (v->cache[i])
+                g_object_unref(v->cache[i]);
+        g_free(v->cache);
+    }
+    g_free(v->pending);
+    if (v->doc)
+        fz_drop_document(v->ctx, v->doc);
+    if (v->ctx)
+        fz_drop_context(v->ctx);
+    g_free(v->path);
+    g_free(v);
+}
+
+static void activate(GtkApplication *app, gpointer data) {
+    Viewer *v = data;
+    v->window = gtk_application_window_new(app);
+    gtk_window_set_decorated(GTK_WINDOW(v->window), FALSE);
+    gtk_window_set_title(GTK_WINDOW(v->window), "c01-pdf-touch");
+    v->picture = gtk_picture_new();
+    gtk_picture_set_content_fit(GTK_PICTURE(v->picture), GTK_CONTENT_FIT_CONTAIN);
+    gtk_widget_set_hexpand(v->picture, TRUE);
+    gtk_widget_set_vexpand(v->picture, TRUE);
+    v->label = gtk_label_new("");
+    gtk_widget_set_halign(v->label, GTK_ALIGN_END);
+    gtk_widget_set_valign(v->label, GTK_ALIGN_START);
+    gtk_widget_set_margin_top(v->label, 10);
+    gtk_widget_set_margin_end(v->label, 14);
+    GtkWidget *overlay = gtk_overlay_new();
+    gtk_overlay_set_child(GTK_OVERLAY(overlay), v->picture);
+    gtk_overlay_add_overlay(GTK_OVERLAY(overlay), v->label);
+    gtk_window_set_child(GTK_WINDOW(v->window), overlay);
+
+    GtkGesture *swipe = gtk_gesture_swipe_new();
+    g_signal_connect(swipe, "swipe", G_CALLBACK(on_swipe), v);
+    gtk_widget_add_controller(v->picture, GTK_EVENT_CONTROLLER(swipe));
+    GtkGesture *click = gtk_gesture_click_new();
+    g_signal_connect(click, "released", G_CALLBACK(on_click), v);
+    gtk_widget_add_controller(v->picture, GTK_EVENT_CONTROLLER(click));
+    GtkEventController *keys = gtk_event_controller_key_new();
+    g_signal_connect(keys, "key-pressed", G_CALLBACK(on_key), v);
+    gtk_widget_add_controller(v->window, keys);
+
+    GtkCssProvider *css = gtk_css_provider_new();
+    gtk_css_provider_load_from_data(css, ".c01-pdf-status{background:rgba(10,12,16,.72);color:#f4f7fa;"
+                                    "padding:4px 10px;border-radius:9px;font-size:15px;}", -1);
+    gtk_style_context_add_provider_for_display(gdk_display_get_default(), GTK_STYLE_PROVIDER(css),
+                                               GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+    gtk_widget_add_css_class(v->label, "c01-pdf-status");
+    gtk_window_fullscreen(GTK_WINDOW(v->window));
+    gtk_window_present(GTK_WINDOW(v->window));
+    show_page(v, 1);
+}
+
+static void open_and_run(GtkApplication *app, const char *path) {
+    Viewer *v = g_new0(Viewer, 1);
+    v->app = app;
+    v->path = g_strdup(path);
+    v->ctx = fz_new_context(NULL, NULL, FZ_STORE_UNLIMITED);
+    if (!v->ctx) {
+        g_printerr("MuPDF: no context\n");
+        exit(1);
+    }
+    fz_register_document_handlers(v->ctx);
+    fz_try(v->ctx)
+        v->doc = fz_open_document(v->ctx, path);
+    fz_catch(v->ctx) {
+        g_printerr("MuPDF: cannot open %s\n", path);
+        exit(1);
+    }
+    v->pages = fz_count_pages(v->ctx, v->doc);
+    if (v->pages < 1)
+        v->pages = 1;
+    v->cache = g_new0(GdkTexture *, v->pages);
+    v->pending = g_new0(gboolean, v->pages);
+    g_queue_init(&v->cache_order);
+    g_mutex_init(&v->lock);
+    v->queue = g_async_queue_new();
+    g_thread_new("mupdf-render", worker, v);
+    g_object_set_data_full(G_OBJECT(app), "viewer", v, free_viewer);
+    activate(app, v);
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2) {
+        g_printerr("usage: c01-pdf-touch FILE.pdf\n");
+        return 2;
+    }
+    GtkApplication *app = gtk_application_new("c01.pdf.touch", G_APPLICATION_DEFAULT_FLAGS);
+    g_signal_connect(app, "activate", G_CALLBACK(open_and_run), (gpointer)argv[1]);
+    int rc = g_application_run(G_APPLICATION(app), 1, argv);
+    g_object_unref(app);
+    return rc;
+}
