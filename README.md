@@ -18,7 +18,7 @@ sudo make install
 ```
 
 Run `mupdf-touch FILE.pdf`; it opens fullscreen. Swipe left/right, tap the left/right third, or use
-Left/Right/PageUp/PageDown to turn pages; Escape closes.
+Left/Right/PageUp/PageDown to turn pages; pinch (or `+`/`-`) zooms; Escape closes.
 
 ## Measured
 

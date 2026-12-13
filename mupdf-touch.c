@@ -10,12 +10,14 @@
 
 typedef struct {
     GtkApplication *app;
-    GtkWidget *window, *picture, *label;
+    GtkWidget *window, *picture, *label, *scroller;
     char *path;
     fz_context *ctx;
     fz_document *doc;
     int pages;
     int page;
+    double zoom, zoom_start;
+    guint generation;
     GAsyncQueue *queue;
     gboolean *pending;
     GdkTexture **cache;
@@ -26,6 +28,7 @@ typedef struct {
 typedef struct {
     Viewer *v;
     int page;
+    guint generation;
 } Job;
 
 static void show_page(Viewer *v, int page);
@@ -41,7 +44,7 @@ static GdkTexture *render_page(Viewer *v, int page) {
     int scale_factor = gtk_widget_get_scale_factor(v->picture);
     if (scale_factor <= 0)
         scale_factor = 1;
-    float target = (float)widget_width * scale_factor;
+    float target = (float)widget_width * scale_factor * v->zoom;
     float source = b.x1 - b.x0;
     float scale = source > 0 ? target / source : 1.0f;
     fz_matrix ctm = fz_scale(scale, scale);
@@ -65,12 +68,29 @@ static GdkTexture *render_page(Viewer *v, int page) {
 typedef struct {
     Viewer *v;
     int page;
+    guint generation;
     GdkTexture *texture;
 } Done;
+
+static void clear_cache(Viewer *v) {
+    for (int i = 0; i < v->pages; i++) {
+        if (v->cache[i]) {
+            g_object_unref(v->cache[i]);
+            v->cache[i] = NULL;
+        }
+    }
+    g_queue_clear(&v->cache_order);
+}
 
 static gboolean page_ready(gpointer data) {
     Done *d = data;
     Viewer *v = d->v;
+    if (d->generation != v->generation) {
+        if (d->texture)
+            g_object_unref(d->texture);
+        g_free(d);
+        return G_SOURCE_REMOVE;
+    }
     int idx = d->page - 1;
     if (idx >= 0 && idx < v->pages) {
         g_mutex_lock(&v->lock);
@@ -109,6 +129,7 @@ static gpointer worker(gpointer data) {
         Done *d = g_new0(Done, 1);
         d->v = v;
         d->page = job->page;
+        d->generation = job->generation;
         d->texture = render_page(v, job->page);
         g_free(job);
         g_idle_add(page_ready, d);
@@ -129,6 +150,7 @@ static void start_page(Viewer *v, int page) {
     Job *job = g_new0(Job, 1);
     job->v = v;
     job->page = page;
+    job->generation = v->generation;
     g_async_queue_push(v->queue, job);
 }
 
@@ -140,7 +162,7 @@ static void show_page(Viewer *v, int page) {
     v->page = page;
     GdkTexture *cached = v->cache[page - 1];
     gtk_picture_set_paintable(GTK_PICTURE(v->picture), cached ? GDK_PAINTABLE(cached) : NULL);
-    gtk_label_set_text(GTK_LABEL(v->label), g_strdup_printf("%d / %d", page, v->pages));
+    gtk_label_set_text(GTK_LABEL(v->label), g_strdup_printf("%d / %d · %.1fx", page, v->pages, v->zoom));
     start_page(v, page);
     start_page(v, page + 1);
     if (page > 1)
@@ -163,6 +185,40 @@ static void on_click(GtkGestureClick *g, int n, double x, double y, gpointer dat
         show_page(v, v->page + 1);
 }
 
+static void on_zoom_begin(GtkGestureZoom *g, GdkEventSequence *seq, gpointer data) {
+    Viewer *v = data;
+    v->zoom_start = v->zoom;
+}
+
+static void on_zoom_changed(GtkGestureZoom *g, double scale, gpointer data) {
+    Viewer *v = data;
+    double z = v->zoom_start * scale;
+    if (z < 1.0) z = 1.0;
+    if (z > 4.0) z = 4.0;
+    v->zoom = z;
+    gtk_label_set_text(GTK_LABEL(v->label), g_strdup_printf("%d / %d · %.1fx", v->page, v->pages, v->zoom));
+}
+
+static void set_zoom(Viewer *v, double z) {
+    if (z < 1.0) z = 1.0;
+    if (z > 4.0) z = 4.0;
+    if (z == v->zoom)
+        return;
+    v->zoom = z;
+    v->generation++;
+    g_mutex_lock(&v->lock);
+    memset(v->pending, 0, sizeof(gboolean) * v->pages);
+    g_mutex_unlock(&v->lock);
+    clear_cache(v);
+    show_page(v, v->page);
+}
+
+static void on_zoom_end(GtkGestureZoom *g, GdkEventSequence *seq, gpointer data) {
+    Viewer *v = data;
+    if (v->zoom_start != v->zoom)
+        set_zoom(v, v->zoom);
+}
+
 static gboolean on_key(GtkEventControllerKey *c, guint keyval, guint keycode, GdkModifierType state, gpointer data) {
     Viewer *v = data;
     const char *name = gdk_keyval_name(keyval);
@@ -174,6 +230,14 @@ static gboolean on_key(GtkEventControllerKey *c, guint keyval, guint keycode, Gd
     }
     if (!g_strcmp0(name, "Left") || !g_strcmp0(name, "Page_Up") || !g_strcmp0(name, "BackSpace")) {
         show_page(v, v->page - 1);
+        return TRUE;
+    }
+    if (!g_strcmp0(name, "plus") || !g_strcmp0(name, "equal") || !g_strcmp0(name, "KP_Add")) {
+        set_zoom(v, v->zoom + 0.5);
+        return TRUE;
+    }
+    if (!g_strcmp0(name, "minus") || !g_strcmp0(name, "KP_Subtract")) {
+        set_zoom(v, v->zoom - 0.5);
         return TRUE;
     }
     if (!g_strcmp0(name, "Escape")) {
@@ -211,15 +275,19 @@ static void activate(GtkApplication *app, gpointer data) {
     gtk_window_set_title(GTK_WINDOW(v->window), "mupdf-touch");
     v->picture = gtk_picture_new();
     gtk_picture_set_content_fit(GTK_PICTURE(v->picture), GTK_CONTENT_FIT_CONTAIN);
+    gtk_picture_set_can_shrink(GTK_PICTURE(v->picture), FALSE);
     gtk_widget_set_hexpand(v->picture, TRUE);
     gtk_widget_set_vexpand(v->picture, TRUE);
+    v->scroller = gtk_scrolled_window_new();
+    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(v->scroller), GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(v->scroller), v->picture);
     v->label = gtk_label_new("");
     gtk_widget_set_halign(v->label, GTK_ALIGN_END);
     gtk_widget_set_valign(v->label, GTK_ALIGN_START);
     gtk_widget_set_margin_top(v->label, 10);
     gtk_widget_set_margin_end(v->label, 14);
     GtkWidget *overlay = gtk_overlay_new();
-    gtk_overlay_set_child(GTK_OVERLAY(overlay), v->picture);
+    gtk_overlay_set_child(GTK_OVERLAY(overlay), v->scroller);
     gtk_overlay_add_overlay(GTK_OVERLAY(overlay), v->label);
     gtk_window_set_child(GTK_WINDOW(v->window), overlay);
 
@@ -229,6 +297,11 @@ static void activate(GtkApplication *app, gpointer data) {
     GtkGesture *click = gtk_gesture_click_new();
     g_signal_connect(click, "released", G_CALLBACK(on_click), v);
     gtk_widget_add_controller(v->picture, GTK_EVENT_CONTROLLER(click));
+    GtkGesture *zoom = gtk_gesture_zoom_new();
+    g_signal_connect(zoom, "scale-changed", G_CALLBACK(on_zoom_changed), v);
+    g_signal_connect(zoom, "begin", G_CALLBACK(on_zoom_begin), v);
+    g_signal_connect(zoom, "end", G_CALLBACK(on_zoom_end), v);
+    gtk_widget_add_controller(v->scroller, GTK_EVENT_CONTROLLER(zoom));
     GtkEventController *keys = gtk_event_controller_key_new();
     g_signal_connect(keys, "key-pressed", G_CALLBACK(on_key), v);
     gtk_widget_add_controller(v->window, keys);
@@ -263,6 +336,9 @@ static void open_and_run(GtkApplication *app, const char *path) {
     v->pages = fz_count_pages(v->ctx, v->doc);
     if (v->pages < 1)
         v->pages = 1;
+    v->zoom = 1.0;
+    v->zoom_start = 1.0;
+    v->generation = 1;
     v->cache = g_new0(GdkTexture *, v->pages);
     v->pending = g_new0(gboolean, v->pages);
     g_queue_init(&v->cache_order);
