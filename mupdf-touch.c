@@ -1,4 +1,4 @@
-// c01-pdf-touch: a fullscreen GTK4 touch viewer over the MuPDF renderer.
+// mupdf-touch: a fullscreen GTK4 touch viewer over the MuPDF renderer.
 // MuPDF decodes/render a page into an RGBA pixmap; GTK4 gets it as a GdkTexture. One worker thread owns the MuPDF
 // context, so the UI never blocks on a page; the next and previous pages are prefetched and a small texture cache
 // keeps the recent ones. Swipe, tap left/right, and Left/Right/PageUp/PageDown turn pages; Escape closes.
@@ -208,7 +208,7 @@ static void activate(GtkApplication *app, gpointer data) {
     Viewer *v = data;
     v->window = gtk_application_window_new(app);
     gtk_window_set_decorated(GTK_WINDOW(v->window), FALSE);
-    gtk_window_set_title(GTK_WINDOW(v->window), "c01-pdf-touch");
+    gtk_window_set_title(GTK_WINDOW(v->window), "mupdf-touch");
     v->picture = gtk_picture_new();
     gtk_picture_set_content_fit(GTK_PICTURE(v->picture), GTK_CONTENT_FIT_CONTAIN);
     gtk_widget_set_hexpand(v->picture, TRUE);
@@ -275,10 +275,10 @@ static void open_and_run(GtkApplication *app, const char *path) {
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        g_printerr("usage: c01-pdf-touch FILE.pdf\n");
+        g_printerr("usage: mupdf-touch FILE.pdf\n");
         return 2;
     }
-    GtkApplication *app = gtk_application_new("c01.pdf.touch", G_APPLICATION_DEFAULT_FLAGS);
+    GtkApplication *app = gtk_application_new("mupdf.touch", G_APPLICATION_DEFAULT_FLAGS);
     g_signal_connect(app, "activate", G_CALLBACK(open_and_run), (gpointer)argv[1]);
     int rc = g_application_run(G_APPLICATION(app), 1, argv);
     g_object_unref(app);

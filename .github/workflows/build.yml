@@ -10,5 +10,5 @@ jobs:
       - run: make
       - uses: actions/upload-artifact@v4
         with:
-          name: c01-pdf-touch-armv7
-          path: c01-pdf-touch
+          name: mupdf-touch-armv7
+          path: mupdf-touch

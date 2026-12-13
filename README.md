@@ -1,4 +1,4 @@
-# c01-pdf-touch
+# mupdf-touch
 
 A touch-first PDF viewer for Alpine/GTK4 on the Nokia C01 Plus. It keeps the **MuPDF** renderer and replaces
 MuPDF-GL's X11/GLFW interface with GTK4: a page is rendered by `libmupdf` into an RGBA pixmap and handed to GTK
@@ -17,7 +17,7 @@ make
 sudo make install
 ```
 
-Run `c01-pdf-touch FILE.pdf`; it opens fullscreen. Swipe left/right, tap the left/right third, or use
+Run `mupdf-touch FILE.pdf`; it opens fullscreen. Swipe left/right, tap the left/right third, or use
 Left/Right/PageUp/PageDown to turn pages; Escape closes.
 
 ## Measured
