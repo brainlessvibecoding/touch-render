@@ -197,7 +197,7 @@ static PageImage *render_page_djvu(Viewer *v, int page, double zoom) {
         ddjvu_format_t *fmt = ddjvu_format_create(DDJVU_FORMAT_RGB24, 0, NULL);
         ddjvu_format_set_row_order(fmt, 1);
         unsigned char *rgb = g_malloc((gsize)w * h * 3);
-        ddjvu_rect_t pg = {0, 0, (unsigned)pw, (unsigned)ph};
+        ddjvu_rect_t pg = {0, 0, (unsigned)w, (unsigned)h};
         ddjvu_rect_t rd = {0, 0, (unsigned)w, (unsigned)h};
         int ok = ddjvu_page_render(dp, DDJVU_RENDER_COLOR, &pg, &rd, fmt, (unsigned long)w * 3, (char *)rgb);
         if (ok) {
