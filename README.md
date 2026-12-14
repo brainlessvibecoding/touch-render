@@ -19,7 +19,7 @@ sudo make install
 
 Run `mupdf-touch FILE.pdf`; it opens fullscreen. Swipe left/right, tap the left/right third, or use
 Left/Right/PageUp/PageDown to turn pages; pinch or the +/− buttons zoom the loaded texture without a re-render;
-the ▲/▼ buttons pan a zoomed page; tap the page counter and use its numeric keypad to jump; Escape closes. It remembers the page and zoom per file under `$XDG_STATE_HOME/mupdf-touch`.
+one-finger dragging pans a zoomed page (raw touch, no re-render); tap the page counter and use its numeric keypad to jump; Escape closes. It remembers the page and zoom per file under `$XDG_STATE_HOME/mupdf-touch`.
 
 ## CI
 
