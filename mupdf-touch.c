@@ -11,7 +11,8 @@
 
 typedef struct {
     GtkApplication *app;
-    GtkWidget *window, *picture, *label, *scroller, *pagepanel, *entry;
+    GtkWidget *window, *picture, *canvas, *label, *scroller, *pagepanel, *entry;
+    GdkTexture *current;
     char *path;
     fz_context *ctx;
     fz_document *doc;
@@ -79,8 +80,8 @@ static GdkTexture *render_page(Viewer *v, int page) {
         return NULL;
     fz_rect b = fz_bound_page(v->ctx, p);
     int widget_width = gtk_widget_get_width(v->picture);
-    if (widget_width <= 0)
-        widget_width = 720;
+    if (widget_width < 200)                 // before the first allocation the view is 1 px wide
+        widget_width = 360;                  // the phone's logical width; the device scale follows below
     int scale_factor = gtk_widget_get_scale_factor(v->picture);
     if (scale_factor <= 0)
         scale_factor = 1;
@@ -148,10 +149,8 @@ static gboolean page_ready(gpointer data) {
                     v->cache[old - 1] = NULL;
                 }
             }
-            if (d->page == v->page) {
-                gtk_picture_set_paintable(GTK_PICTURE(v->picture), GDK_PAINTABLE(d->texture));
+            if (d->page == v->page)
                 fit_picture(v, d->texture);
-            }
         }
     } else if (d->texture) {
         g_object_unref(d->texture);
@@ -197,13 +196,28 @@ static void start_page(Viewer *v, int page) {
 }
 
 static void fit_picture(Viewer *v, GdkTexture *texture) {
-    if (!texture)
+    if (!texture) {
+        if (v->current) {
+            g_object_unref(v->current);
+            v->current = NULL;
+        }
+        gtk_widget_set_size_request(v->picture, 1, 1);
         return;
+    }
+    if (v->current != texture) {
+        if (v->current)
+            g_object_unref(v->current);
+        v->current = g_object_ref(texture);
+    }
     int sf = gtk_widget_get_scale_factor(v->picture);
     if (sf <= 0) sf = 1;
     int w = (int)(gdk_texture_get_width(texture) / (double)sf * v->zoom);
     int h = (int)(gdk_texture_get_height(texture) / (double)sf * v->zoom);
     gtk_widget_set_size_request(v->picture, w, h);
+    gtk_widget_set_size_request(v->canvas, w, h);
+    gtk_drawing_area_set_content_width(GTK_DRAWING_AREA(v->picture), w);
+    gtk_drawing_area_set_content_height(GTK_DRAWING_AREA(v->picture), h);
+    gtk_widget_queue_draw(v->picture);
 }
 
 static void show_page(Viewer *v, int page) {
@@ -213,7 +227,6 @@ static void show_page(Viewer *v, int page) {
         page = v->pages;
     v->page = page;
     GdkTexture *cached = v->cache[page - 1];
-    gtk_picture_set_paintable(GTK_PICTURE(v->picture), cached ? GDK_PAINTABLE(cached) : NULL);
     fit_picture(v, cached);
     gtk_label_set_text(GTK_LABEL(v->label), g_strdup_printf("%d / %d · %.1fx", page, v->pages, v->zoom));
     save_state(v);
@@ -387,6 +400,8 @@ static void free_viewer(gpointer data) {
         g_free(v->cache);
     }
     g_free(v->pending);
+    if (v->current)
+        g_object_unref(v->current);
     if (v->doc)
         fz_drop_document(v->ctx, v->doc);
     if (v->ctx)
@@ -395,20 +410,35 @@ static void free_viewer(gpointer data) {
     g_free(v);
 }
 
+static void draw_page(GtkDrawingArea *area, cairo_t *cr, int width, int height, gpointer data) {
+    Viewer *v = data;
+    if (!v->current)
+        return;
+    GtkSnapshot *snapshot = gtk_snapshot_new();
+    graphene_rect_t rect = GRAPHENE_RECT_INIT(0, 0, width, height);
+    gtk_snapshot_append_texture(snapshot, v->current, &rect);
+    GskRenderNode *node = gtk_snapshot_free_to_node(snapshot);
+    if (node) {
+        gsk_render_node_draw(node, cr);
+        gsk_render_node_unref(node);
+    }
+}
+
 static void activate(GtkApplication *app, gpointer data) {
     Viewer *v = data;
     v->window = gtk_application_window_new(app);
     gtk_window_set_decorated(GTK_WINDOW(v->window), FALSE);
     gtk_window_set_title(GTK_WINDOW(v->window), "mupdf-touch");
-    v->picture = gtk_picture_new();
-    gtk_picture_set_content_fit(GTK_PICTURE(v->picture), GTK_CONTENT_FIT_CONTAIN);
-    gtk_picture_set_can_shrink(GTK_PICTURE(v->picture), FALSE);
+    v->picture = gtk_drawing_area_new();
     gtk_widget_set_hexpand(v->picture, FALSE);
     gtk_widget_set_vexpand(v->picture, FALSE);
     gtk_widget_set_focusable(v->picture, TRUE);
+    gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(v->picture), draw_page, v, NULL);
     v->scroller = gtk_scrolled_window_new();
     gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(v->scroller), GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);
-    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(v->scroller), v->picture);
+    v->canvas = gtk_fixed_new();
+    gtk_fixed_put(GTK_FIXED(v->canvas), v->picture, 0, 0);
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(v->scroller), v->canvas);
     v->label = gtk_label_new("");
     gtk_widget_set_halign(v->label, GTK_ALIGN_END);
     gtk_widget_set_valign(v->label, GTK_ALIGN_START);
