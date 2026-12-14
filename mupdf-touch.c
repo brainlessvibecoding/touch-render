@@ -13,6 +13,7 @@ typedef struct {
     GtkApplication *app;
     GtkWidget *window, *picture, *canvas, *label, *scroller, *pagepanel, *entry;
     GdkTexture *current;
+    double pan_h, pan_v;
     char *path;
     fz_context *ctx;
     fz_document *doc;
@@ -215,6 +216,7 @@ static void fit_picture(Viewer *v, GdkTexture *texture) {
     int h = (int)(gdk_texture_get_height(texture) / (double)sf * v->zoom);
     gtk_widget_set_size_request(v->picture, w, h);
     gtk_widget_set_size_request(v->canvas, w, h);
+    gtk_widget_queue_resize(v->canvas);
     gtk_drawing_area_set_content_width(GTK_DRAWING_AREA(v->picture), w);
     gtk_drawing_area_set_content_height(GTK_DRAWING_AREA(v->picture), h);
     gtk_widget_queue_draw(v->picture);
@@ -288,6 +290,15 @@ static void on_page_button(GtkButton *button, gpointer data) {
     }
 }
 
+static void scroll_by(Viewer *v, double dy) {
+    GtkAdjustment *a = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(v->scroller));
+    double max = gtk_adjustment_get_upper(a) - gtk_adjustment_get_page_size(a);
+    gtk_adjustment_set_value(a, CLAMP(gtk_adjustment_get_value(a) + dy, gtk_adjustment_get_lower(a), max));
+}
+
+static void on_scroll_up(GtkButton *b, gpointer data) { scroll_by((Viewer *)data, -240); }
+static void on_scroll_down(GtkButton *b, gpointer data) { scroll_by((Viewer *)data, 240); }
+
 static void on_zoom_plus(GtkButton *b, gpointer data) {
     set_zoom((Viewer *)data, ((Viewer *)data)->zoom + 0.5);
 }
@@ -301,8 +312,26 @@ static void on_page_label_click(GtkGestureClick *g, int n, double x, double y, g
     open_page_popover((Viewer *)data);
 }
 
+static void on_drag_begin(GtkGestureDrag *g, double x, double y, gpointer data) {
+    Viewer *v = data;
+    GtkAdjustment *h = gtk_scrolled_window_get_hadjustment(GTK_SCROLLED_WINDOW(v->scroller));
+    GtkAdjustment *va = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(v->scroller));
+    v->pan_h = gtk_adjustment_get_value(h);
+    v->pan_v = gtk_adjustment_get_value(va);
+}
+
+static void on_drag_update(GtkGestureDrag *g, double ox, double oy, gpointer data) {
+    Viewer *v = data;
+    GtkAdjustment *h = gtk_scrolled_window_get_hadjustment(GTK_SCROLLED_WINDOW(v->scroller));
+    GtkAdjustment *va = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(v->scroller));
+    gtk_adjustment_set_value(h, CLAMP(v->pan_h - ox, gtk_adjustment_get_lower(h), gtk_adjustment_get_upper(h) - gtk_adjustment_get_page_size(h)));
+    gtk_adjustment_set_value(va, CLAMP(v->pan_v - oy, gtk_adjustment_get_lower(va), gtk_adjustment_get_upper(va) - gtk_adjustment_get_page_size(va)));
+}
+
 static void on_swipe(GtkGestureSwipe *g, double vx, double vy, gpointer data) {
     Viewer *v = data;
+    if (v->zoom > 1.01)
+        return;
     if (ABS(vx) < 180 || ABS(vx) < ABS(vy))
         return;
     show_page(v, v->page + (vx < 0 ? 1 : -1));
@@ -455,6 +484,11 @@ static void activate(GtkApplication *app, gpointer data) {
     GtkGesture *click = gtk_gesture_click_new();
     g_signal_connect(click, "released", G_CALLBACK(on_click), v);
     gtk_widget_add_controller(v->picture, GTK_EVENT_CONTROLLER(click));
+    GtkGesture *drag = gtk_gesture_drag_new();
+    g_signal_connect(drag, "drag-begin", G_CALLBACK(on_drag_begin), v);
+    g_signal_connect(drag, "drag-update", G_CALLBACK(on_drag_update), v);
+    gtk_widget_add_controller(v->window, GTK_EVENT_CONTROLLER(drag));
+    gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(drag), GTK_PHASE_CAPTURE);
     GtkGesture *zoom = gtk_gesture_zoom_new();
     g_signal_connect(zoom, "scale-changed", G_CALLBACK(on_zoom_changed), v);
     g_signal_connect(zoom, "begin", G_CALLBACK(on_zoom_begin), v);
@@ -509,6 +543,19 @@ static void activate(GtkApplication *app, gpointer data) {
     gtk_box_append(GTK_BOX(zoomrow), minus);
     gtk_box_append(GTK_BOX(zoomrow), plus);
     gtk_overlay_add_overlay(GTK_OVERLAY(overlay), zoomrow);
+    GtkWidget *scrollbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+    gtk_widget_set_halign(scrollbox, GTK_ALIGN_END);
+    gtk_widget_set_valign(scrollbox, GTK_ALIGN_CENTER);
+    gtk_widget_set_margin_end(scrollbox, 8);
+    GtkWidget *up = gtk_button_new_with_label("▲");
+    GtkWidget *down = gtk_button_new_with_label("▼");
+    gtk_widget_set_size_request(up, 46, 46);
+    gtk_widget_set_size_request(down, 46, 46);
+    g_signal_connect(up, "clicked", G_CALLBACK(on_scroll_up), v);
+    g_signal_connect(down, "clicked", G_CALLBACK(on_scroll_down), v);
+    gtk_box_append(GTK_BOX(scrollbox), up);
+    gtk_box_append(GTK_BOX(scrollbox), down);
+    gtk_overlay_add_overlay(GTK_OVERLAY(overlay), scrollbox);
     GtkGesture *label_click = gtk_gesture_click_new();
     g_signal_connect(label_click, "released", G_CALLBACK(on_page_label_click), v);
     gtk_widget_add_controller(v->label, GTK_EVENT_CONTROLLER(label_click));
