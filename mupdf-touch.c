@@ -8,9 +8,10 @@
 
 #define CACHE_KEEP 8
 
+
 typedef struct {
     GtkApplication *app;
-    GtkWidget *window, *picture, *label, *scroller;
+    GtkWidget *window, *picture, *label, *scroller, *popover, *entry;
     char *path;
     fz_context *ctx;
     fz_document *doc;
@@ -25,6 +26,9 @@ typedef struct {
     GMutex lock;
 } Viewer;
 
+static void save_state(Viewer *v);
+static void fit_picture(Viewer *v, GdkTexture *texture);
+
 typedef struct {
     Viewer *v;
     int page;
@@ -32,6 +36,41 @@ typedef struct {
 } Job;
 
 static void show_page(Viewer *v, int page);
+
+static char *state_path(Viewer *v) {
+    char *sum = g_compute_checksum_for_string(G_CHECKSUM_SHA1, v->path, -1);
+    char *dir = g_build_filename(g_get_user_state_dir(), "mupdf-touch", NULL);
+    g_mkdir_with_parents(dir, 0700);
+    char *path = g_build_filename(dir, sum, NULL);
+    g_free(dir);
+    g_free(sum);
+    return path;
+}
+
+static void load_state(Viewer *v) {
+    char *path = state_path(v);
+    GKeyFile *kf = g_key_file_new();
+    if (g_key_file_load_from_file(kf, path, G_KEY_FILE_NONE, NULL)) {
+        int page = g_key_file_get_integer(kf, "view", "page", NULL);
+        double zoom = g_key_file_get_double(kf, "view", "zoom", NULL);
+        if (page >= 1 && page <= v->pages)
+            v->page = page;
+        if (zoom >= 1.0 && zoom <= 4.0)
+            v->zoom = zoom;
+    }
+    g_key_file_free(kf);
+    g_free(path);
+}
+
+static void save_state(Viewer *v) {
+    char *path = state_path(v);
+    GKeyFile *kf = g_key_file_new();
+    g_key_file_set_integer(kf, "view", "page", v->page);
+    g_key_file_set_double(kf, "view", "zoom", v->zoom);
+    g_key_file_save_to_file(kf, path, NULL);
+    g_key_file_free(kf);
+    g_free(path);
+}
 
 static GdkTexture *render_page(Viewer *v, int page) {
     fz_page *p = fz_load_page(v->ctx, v->doc, page - 1);
@@ -44,7 +83,7 @@ static GdkTexture *render_page(Viewer *v, int page) {
     int scale_factor = gtk_widget_get_scale_factor(v->picture);
     if (scale_factor <= 0)
         scale_factor = 1;
-    float target = (float)widget_width * scale_factor * v->zoom;
+    float target = (float)widget_width * scale_factor;
     float source = b.x1 - b.x0;
     float scale = source > 0 ? target / source : 1.0f;
     fz_matrix ctm = fz_scale(scale, scale);
@@ -108,8 +147,10 @@ static gboolean page_ready(gpointer data) {
                     v->cache[old - 1] = NULL;
                 }
             }
-            if (d->page == v->page)
+            if (d->page == v->page) {
                 gtk_picture_set_paintable(GTK_PICTURE(v->picture), GDK_PAINTABLE(d->texture));
+                fit_picture(v, d->texture);
+            }
         }
     } else if (d->texture) {
         g_object_unref(d->texture);
@@ -154,6 +195,16 @@ static void start_page(Viewer *v, int page) {
     g_async_queue_push(v->queue, job);
 }
 
+static void fit_picture(Viewer *v, GdkTexture *texture) {
+    if (!texture)
+        return;
+    int sf = gtk_widget_get_scale_factor(v->picture);
+    if (sf <= 0) sf = 1;
+    int w = (int)(gdk_texture_get_width(texture) / (double)sf * v->zoom);
+    int h = (int)(gdk_texture_get_height(texture) / (double)sf * v->zoom);
+    gtk_widget_set_size_request(v->picture, w, h);
+}
+
 static void show_page(Viewer *v, int page) {
     if (page < 1)
         page = 1;
@@ -162,11 +213,37 @@ static void show_page(Viewer *v, int page) {
     v->page = page;
     GdkTexture *cached = v->cache[page - 1];
     gtk_picture_set_paintable(GTK_PICTURE(v->picture), cached ? GDK_PAINTABLE(cached) : NULL);
+    fit_picture(v, cached);
     gtk_label_set_text(GTK_LABEL(v->label), g_strdup_printf("%d / %d · %.1fx", page, v->pages, v->zoom));
+    save_state(v);
     start_page(v, page);
     start_page(v, page + 1);
     if (page > 1)
         start_page(v, page - 1);
+}
+
+static void on_jump(GtkEntry *entry, gpointer data) {
+    Viewer *v = data;
+    const char *text = gtk_editable_get_text(GTK_EDITABLE(entry));
+    char *end = NULL;
+    long page = g_ascii_strtoll(text, &end, 10);
+    if (end && end != text && page >= 1 && page <= v->pages)
+        show_page(v, (int)page);
+    gtk_widget_set_visible(v->entry, FALSE);
+}
+
+static void open_page_popover(Viewer *v) {
+    char buf[32];
+    snprintf(buf, sizeof(buf), "%d", v->page);
+    gtk_editable_set_text(GTK_EDITABLE(v->entry), buf);
+    gtk_editable_select_region(GTK_EDITABLE(v->entry), 0, -1);
+    gtk_widget_set_visible(v->entry, TRUE);
+    gtk_widget_grab_focus(v->entry);
+}
+
+static void on_page_label_click(GtkGestureClick *g, int n, double x, double y, gpointer data) {
+    (void)g; (void)n; (void)x; (void)y;
+    open_page_popover((Viewer *)data);
 }
 
 static void on_swipe(GtkGestureSwipe *g, double vx, double vy, gpointer data) {
@@ -202,15 +279,15 @@ static void on_zoom_changed(GtkGestureZoom *g, double scale, gpointer data) {
 static void set_zoom(Viewer *v, double z) {
     if (z < 1.0) z = 1.0;
     if (z > 4.0) z = 4.0;
-    if (z == v->zoom)
+    if (z == v->zoom) {
+        fit_picture(v, v->cache[v->page - 1]);
+        save_state(v);
         return;
+    }
     v->zoom = z;
-    v->generation++;
-    g_mutex_lock(&v->lock);
-    memset(v->pending, 0, sizeof(gboolean) * v->pages);
-    g_mutex_unlock(&v->lock);
-    clear_cache(v);
-    show_page(v, v->page);
+    fit_picture(v, v->cache[v->page - 1]);
+    gtk_label_set_text(GTK_LABEL(v->label), g_strdup_printf("%d / %d · %.1fx", v->page, v->pages, v->zoom));
+    save_state(v);
 }
 
 static void on_zoom_end(GtkGestureZoom *g, GdkEventSequence *seq, gpointer data) {
@@ -232,6 +309,10 @@ static gboolean on_key(GtkEventControllerKey *c, guint keyval, guint keycode, Gd
         show_page(v, v->page - 1);
         return TRUE;
     }
+    if (!g_strcmp0(name, "g") || !g_strcmp0(name, "p")) {
+        open_page_popover(v);
+        return TRUE;
+    }
     if (!g_strcmp0(name, "plus") || !g_strcmp0(name, "equal") || !g_strcmp0(name, "KP_Add")) {
         set_zoom(v, v->zoom + 0.5);
         return TRUE;
@@ -241,6 +322,10 @@ static gboolean on_key(GtkEventControllerKey *c, guint keyval, guint keycode, Gd
         return TRUE;
     }
     if (!g_strcmp0(name, "Escape")) {
+        if (gtk_widget_get_visible(v->entry)) {
+            gtk_widget_set_visible(v->entry, FALSE);
+            return TRUE;
+        }
         gtk_window_close(GTK_WINDOW(v->window));
         return TRUE;
     }
@@ -301,7 +386,7 @@ static void activate(GtkApplication *app, gpointer data) {
     g_signal_connect(zoom, "scale-changed", G_CALLBACK(on_zoom_changed), v);
     g_signal_connect(zoom, "begin", G_CALLBACK(on_zoom_begin), v);
     g_signal_connect(zoom, "end", G_CALLBACK(on_zoom_end), v);
-    gtk_widget_add_controller(v->scroller, GTK_EVENT_CONTROLLER(zoom));
+    gtk_widget_add_controller(v->picture, GTK_EVENT_CONTROLLER(zoom));
     GtkEventController *keys = gtk_event_controller_key_new();
     g_signal_connect(keys, "key-pressed", G_CALLBACK(on_key), v);
     gtk_widget_add_controller(v->window, keys);
@@ -311,10 +396,25 @@ static void activate(GtkApplication *app, gpointer data) {
                                     "padding:4px 10px;border-radius:9px;font-size:15px;}", -1);
     gtk_style_context_add_provider_for_display(gdk_display_get_default(), GTK_STYLE_PROVIDER(css),
                                                GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+    v->entry = gtk_entry_new();
+    gtk_entry_set_input_purpose(GTK_ENTRY(v->entry), GTK_INPUT_PURPOSE_NUMBER);
+    gtk_entry_set_placeholder_text(GTK_ENTRY(v->entry), "page");
+    gtk_entry_set_alignment(GTK_ENTRY(v->entry), 0.5);
+    gtk_widget_set_size_request(v->entry, 180, -1);
+    gtk_widget_set_halign(v->entry, GTK_ALIGN_CENTER);
+    gtk_widget_set_valign(v->entry, GTK_ALIGN_START);
+    gtk_widget_set_margin_top(v->entry, 40);
+    gtk_widget_set_visible(v->entry, FALSE);
+    gtk_overlay_add_overlay(GTK_OVERLAY(overlay), v->entry);
+    g_signal_connect(v->entry, "activate", G_CALLBACK(on_jump), v);
+    GtkGesture *label_click = gtk_gesture_click_new();
+    g_signal_connect(label_click, "released", G_CALLBACK(on_page_label_click), v);
+    gtk_widget_add_controller(v->label, GTK_EVENT_CONTROLLER(label_click));
+    gtk_widget_set_can_target(v->label, TRUE);
     gtk_widget_add_css_class(v->label, "c01-pdf-status");
     gtk_window_fullscreen(GTK_WINDOW(v->window));
     gtk_window_present(GTK_WINDOW(v->window));
-    show_page(v, 1);
+    show_page(v, v->page);
 }
 
 static void open_and_run(GtkApplication *app, const char *path) {
@@ -339,10 +439,12 @@ static void open_and_run(GtkApplication *app, const char *path) {
     v->zoom = 1.0;
     v->zoom_start = 1.0;
     v->generation = 1;
+    v->page = 1;
     v->cache = g_new0(GdkTexture *, v->pages);
     v->pending = g_new0(gboolean, v->pages);
     g_queue_init(&v->cache_order);
     g_mutex_init(&v->lock);
+    load_state(v);
     v->queue = g_async_queue_new();
     g_thread_new("mupdf-render", worker, v);
     g_object_set_data_full(G_OBJECT(app), "viewer", v, free_viewer);

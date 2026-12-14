@@ -18,7 +18,8 @@ sudo make install
 ```
 
 Run `mupdf-touch FILE.pdf`; it opens fullscreen. Swipe left/right, tap the left/right third, or use
-Left/Right/PageUp/PageDown to turn pages; pinch (or `+`/`-`) zooms; Escape closes.
+Left/Right/PageUp/PageDown to turn pages; pinch zooms the loaded texture without a re-render; tap the page counter
+to type a page number; Escape closes. It remembers the page and zoom per file under `$XDG_STATE_HOME/mupdf-touch`.
 
 ## CI
 
