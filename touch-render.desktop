@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=Touch Render
+Comment=Touch-first PDF and DjVu viewer
+Exec=/usr/local/bin/touch-render %f
+MimeType=application/pdf;image/vnd.djvu;
+Type=Application
+Terminal=false
+Categories=Office;Viewer;
