@@ -119,6 +119,13 @@ static PageImage *render_page(Viewer *v, int page, double zoom) {
         scale_factor = 1;
     float target = (float)widget_width * scale_factor * zoom;
     float source = b.x1 - b.x0;
+    float source_h = b.y1 - b.y0;
+    int widget_height = gtk_widget_get_height(v->window);
+    if (widget_height < 300)
+        widget_height = 640;
+    float height_target = (float)widget_height * scale_factor * zoom;
+    if (source > 0 && source_h > 0 && target * (source_h / source) < height_target)
+        target = height_target * source / source_h;
     float scale = source > 0 ? target / source : 1.0f;
     fz_matrix ctm = fz_scale(scale, scale);
     fz_pixmap *pix = fz_new_pixmap_from_page(v->ctx, p, ctm, fz_device_rgb(v->ctx), 1);
@@ -192,6 +199,14 @@ static PageImage *render_page_djvu(Viewer *v, int page, double zoom) {
         if (sf <= 0) sf = 1;
         int w = (int)(widget_width * sf * zoom);
         int h = (int)((double)ph * w / pw + 0.5);
+        int wh = gtk_widget_get_height(v->window);
+        if (wh < 300)
+            wh = 640;
+        int need_h = (int)(wh * sf * zoom);
+        if (h < need_h) {
+            h = need_h;
+            w = (int)((double)ph > 0 ? (double)h * pw / ph + 0.5 : w);
+        }
         if (w < 1) w = 1;
         if (h < 1) h = 1;
         ddjvu_format_t *fmt = ddjvu_format_create(DDJVU_FORMAT_RGB24, 0, NULL);
