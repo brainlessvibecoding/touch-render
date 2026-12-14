@@ -11,7 +11,7 @@
 
 typedef struct {
     GtkApplication *app;
-    GtkWidget *window, *picture, *label, *scroller, *popover, *entry;
+    GtkWidget *window, *picture, *label, *scroller, *pagepanel, *entry;
     char *path;
     fz_context *ctx;
     fz_document *doc;
@@ -28,6 +28,7 @@ typedef struct {
 
 static void save_state(Viewer *v);
 static void fit_picture(Viewer *v, GdkTexture *texture);
+static void set_zoom(Viewer *v, double z);
 
 typedef struct {
     Viewer *v;
@@ -229,7 +230,8 @@ static void on_jump(GtkEntry *entry, gpointer data) {
     long page = g_ascii_strtoll(text, &end, 10);
     if (end && end != text && page >= 1 && page <= v->pages)
         show_page(v, (int)page);
-    gtk_widget_set_visible(v->entry, FALSE);
+    gtk_widget_set_visible(v->pagepanel, FALSE);
+    gtk_window_set_focus(GTK_WINDOW(v->window), NULL);
 }
 
 static void open_page_popover(Viewer *v) {
@@ -237,8 +239,48 @@ static void open_page_popover(Viewer *v) {
     snprintf(buf, sizeof(buf), "%d", v->page);
     gtk_editable_set_text(GTK_EDITABLE(v->entry), buf);
     gtk_editable_select_region(GTK_EDITABLE(v->entry), 0, -1);
-    gtk_widget_set_visible(v->entry, TRUE);
-    gtk_widget_grab_focus(v->entry);
+    gtk_widget_set_visible(v->pagepanel, TRUE);
+}
+
+static void page_append(Viewer *v, const char *s) {
+    char buf[32];
+    const char *old = gtk_editable_get_text(GTK_EDITABLE(v->entry));
+    if (strlen(old) >= 6)
+        return;
+    snprintf(buf, sizeof(buf), "%s%s", old, s);
+    gtk_editable_set_text(GTK_EDITABLE(v->entry), buf);
+}
+
+static void close_page_panel(Viewer *v) {
+    gtk_widget_set_visible(v->pagepanel, FALSE);
+    gtk_window_set_focus(GTK_WINDOW(v->window), NULL);
+    gtk_widget_grab_focus(v->picture);
+}
+
+static void on_page_button(GtkButton *button, gpointer data) {
+    Viewer *v = data;
+    const char *label = gtk_button_get_label(button);
+    if (!g_strcmp0(label, "OK")) {
+        on_jump(GTK_ENTRY(v->entry), v);
+    } else if (!g_strcmp0(label, "×")) {
+        close_page_panel(v);
+    } else if (!g_strcmp0(label, "⌫")) {
+        char buf[32];
+        snprintf(buf, sizeof(buf), "%s", gtk_editable_get_text(GTK_EDITABLE(v->entry)));
+        size_t n = strlen(buf);
+        if (n) buf[n - 1] = '\0';
+        gtk_editable_set_text(GTK_EDITABLE(v->entry), buf);
+    } else {
+        page_append(v, label);
+    }
+}
+
+static void on_zoom_plus(GtkButton *b, gpointer data) {
+    set_zoom((Viewer *)data, ((Viewer *)data)->zoom + 0.5);
+}
+
+static void on_zoom_minus(GtkButton *b, gpointer data) {
+    set_zoom((Viewer *)data, ((Viewer *)data)->zoom - 0.5);
 }
 
 static void on_page_label_click(GtkGestureClick *g, int n, double x, double y, gpointer data) {
@@ -322,8 +364,8 @@ static gboolean on_key(GtkEventControllerKey *c, guint keyval, guint keycode, Gd
         return TRUE;
     }
     if (!g_strcmp0(name, "Escape")) {
-        if (gtk_widget_get_visible(v->entry)) {
-            gtk_widget_set_visible(v->entry, FALSE);
+        if (gtk_widget_get_visible(v->pagepanel)) {
+            close_page_panel(v);
             return TRUE;
         }
         gtk_window_close(GTK_WINDOW(v->window));
@@ -361,8 +403,9 @@ static void activate(GtkApplication *app, gpointer data) {
     v->picture = gtk_picture_new();
     gtk_picture_set_content_fit(GTK_PICTURE(v->picture), GTK_CONTENT_FIT_CONTAIN);
     gtk_picture_set_can_shrink(GTK_PICTURE(v->picture), FALSE);
-    gtk_widget_set_hexpand(v->picture, TRUE);
-    gtk_widget_set_vexpand(v->picture, TRUE);
+    gtk_widget_set_hexpand(v->picture, FALSE);
+    gtk_widget_set_vexpand(v->picture, FALSE);
+    gtk_widget_set_focusable(v->picture, TRUE);
     v->scroller = gtk_scrolled_window_new();
     gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(v->scroller), GTK_POLICY_AUTOMATIC, GTK_POLICY_AUTOMATIC);
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(v->scroller), v->picture);
@@ -400,13 +443,42 @@ static void activate(GtkApplication *app, gpointer data) {
     gtk_entry_set_input_purpose(GTK_ENTRY(v->entry), GTK_INPUT_PURPOSE_NUMBER);
     gtk_entry_set_placeholder_text(GTK_ENTRY(v->entry), "page");
     gtk_entry_set_alignment(GTK_ENTRY(v->entry), 0.5);
-    gtk_widget_set_size_request(v->entry, 180, -1);
-    gtk_widget_set_halign(v->entry, GTK_ALIGN_CENTER);
-    gtk_widget_set_valign(v->entry, GTK_ALIGN_START);
-    gtk_widget_set_margin_top(v->entry, 40);
-    gtk_widget_set_visible(v->entry, FALSE);
-    gtk_overlay_add_overlay(GTK_OVERLAY(overlay), v->entry);
+    gtk_widget_set_size_request(v->entry, 210, -1);
+    gtk_widget_set_focusable(v->entry, FALSE);
+    gtk_editable_set_editable(GTK_EDITABLE(v->entry), FALSE);
     g_signal_connect(v->entry, "activate", G_CALLBACK(on_jump), v);
+    GtkWidget *grid = gtk_grid_new();
+    gtk_grid_set_row_spacing(GTK_GRID(grid), 4);
+    gtk_grid_set_column_spacing(GTK_GRID(grid), 4);
+    const char *pagekeys[] = {"1","2","3","4","5","6","7","8","9","⌫","0","OK","×"};
+    for (int i = 0; i < 13; i++) {
+        GtkWidget *btn = gtk_button_new_with_label(pagekeys[i]);
+        gtk_widget_set_size_request(btn, 58, 40);
+        g_signal_connect(btn, "clicked", G_CALLBACK(on_page_button), v);
+        gtk_grid_attach(GTK_GRID(grid), btn, i % 3, i / 3, 1, 1);
+    }
+    v->pagepanel = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+    gtk_widget_add_css_class(v->pagepanel, "c01-page-panel");
+    gtk_widget_set_halign(v->pagepanel, GTK_ALIGN_CENTER);
+    gtk_widget_set_valign(v->pagepanel, GTK_ALIGN_CENTER);
+    gtk_box_append(GTK_BOX(v->pagepanel), v->entry);
+    gtk_box_append(GTK_BOX(v->pagepanel), grid);
+    gtk_widget_set_visible(v->pagepanel, FALSE);
+    gtk_overlay_add_overlay(GTK_OVERLAY(overlay), v->pagepanel);
+    GtkWidget *zoomrow = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+    gtk_widget_set_halign(zoomrow, GTK_ALIGN_START);
+    gtk_widget_set_valign(zoomrow, GTK_ALIGN_START);
+    gtk_widget_set_margin_top(zoomrow, 8);
+    gtk_widget_set_margin_start(zoomrow, 8);
+    GtkWidget *minus = gtk_button_new_with_label("−");
+    GtkWidget *plus = gtk_button_new_with_label("+");
+    gtk_widget_set_size_request(minus, 46, 38);
+    gtk_widget_set_size_request(plus, 46, 38);
+    g_signal_connect(minus, "clicked", G_CALLBACK(on_zoom_minus), v);
+    g_signal_connect(plus, "clicked", G_CALLBACK(on_zoom_plus), v);
+    gtk_box_append(GTK_BOX(zoomrow), minus);
+    gtk_box_append(GTK_BOX(zoomrow), plus);
+    gtk_overlay_add_overlay(GTK_OVERLAY(overlay), zoomrow);
     GtkGesture *label_click = gtk_gesture_click_new();
     g_signal_connect(label_click, "released", G_CALLBACK(on_page_label_click), v);
     gtk_widget_add_controller(v->label, GTK_EVENT_CONTROLLER(label_click));
