@@ -45,6 +45,8 @@ typedef struct {
     int page;
     double zoom, zoom_start;
     int rotation;
+    int view_w, view_h, view_sf;
+    guint resize_id;
     guint generation;
     GAsyncQueue *queue;
     gboolean *pending;
@@ -111,16 +113,14 @@ static PageImage *render_page(Viewer *v, int page, double zoom) {
     if (!p)
         return NULL;
     fz_rect b = fz_bound_page(v->ctx, p);
-    int widget_width = gtk_widget_get_width(v->window);
+    int widget_width = v->view_w;
     if (widget_width < 200)
         widget_width = 360;
-    int scale_factor = gtk_widget_get_scale_factor(v->picture);
-    if (scale_factor <= 0)
-        scale_factor = 1;
+    int scale_factor = v->view_sf > 0 ? v->view_sf : 1;
     float target = (float)widget_width * scale_factor * zoom;
     float source = b.x1 - b.x0;
     float source_h = b.y1 - b.y0;
-    int widget_height = gtk_widget_get_height(v->window);
+    int widget_height = v->view_h;
     if (widget_height < 300)
         widget_height = 640;
     float height_target = (float)widget_height * scale_factor * zoom;
@@ -193,13 +193,12 @@ static PageImage *render_page_djvu(Viewer *v, int page, double zoom) {
     }
     PageImage *im = NULL;
     if (pw > 0 && ph > 0) {
-        int widget_width = gtk_widget_get_width(v->window);
+        int widget_width = v->view_w;
         if (widget_width < 200) widget_width = 360;
-        int sf = gtk_widget_get_scale_factor(v->picture);
-        if (sf <= 0) sf = 1;
+        int sf = v->view_sf > 0 ? v->view_sf : 1;
         int w = (int)(widget_width * sf * zoom);
         int h = (int)((double)ph * w / pw + 0.5);
-        int wh = gtk_widget_get_height(v->window);
+        int wh = v->view_h;
         if (wh < 300)
             wh = 640;
         int need_h = (int)(wh * sf * zoom);
@@ -316,6 +315,12 @@ static gpointer worker(gpointer data) {
 static void start_page(Viewer *v, int page) {
     if (page < 1 || page > v->pages)
         return;
+    int w = gtk_widget_get_width(v->window);
+    int h = gtk_widget_get_height(v->window);
+    int sf = gtk_widget_get_scale_factor(v->picture);
+    if (w > 0) v->view_w = w;
+    if (h > 0) v->view_h = h;
+    if (sf > 0) v->view_sf = sf;
     g_mutex_lock(&v->lock);
     if (v->pending[page - 1]) {
         g_mutex_unlock(&v->lock);
@@ -640,6 +645,39 @@ static void draw_page(GtkDrawingArea *area, cairo_t *cr, int width, int height, 
     cairo_restore(cr);
 }
 
+static gboolean resize_timeout(gpointer data) {
+    Viewer *v = data;
+    v->resize_id = 0;
+    int w = gtk_widget_get_width(v->window);
+    int h = gtk_widget_get_height(v->window);
+    int sf = gtk_widget_get_scale_factor(v->picture);
+    if (w < 10 || h < 10)
+        return G_SOURCE_REMOVE;
+    if (w == v->view_w && h == v->view_h && sf == v->view_sf)
+        return G_SOURCE_REMOVE;
+    v->view_w = w;
+    v->view_h = h;
+    if (sf > 0) v->view_sf = sf;
+    v->generation++;
+    g_mutex_lock(&v->lock);
+    for (int i = 0; i < v->pages; i++)
+        v->pending[i] = FALSE;
+    g_mutex_unlock(&v->lock);
+    clear_cache(v);
+    start_page(v, v->page);
+    if (v->page < v->pages) start_page(v, v->page + 1);
+    if (v->page > 1) start_page(v, v->page - 1);
+    return G_SOURCE_REMOVE;
+}
+
+static void on_view_resize(GObject *obj, GParamSpec *pspec, gpointer data) {
+    Viewer *v = data;
+    (void)obj; (void)pspec;
+    if (v->resize_id)
+        g_source_remove(v->resize_id);
+    v->resize_id = g_timeout_add(120, resize_timeout, v);
+}
+
 static void activate(GtkApplication *app, gpointer data) {
     Viewer *v = data;
     v->window = gtk_application_window_new(app);
@@ -658,6 +696,10 @@ static void activate(GtkApplication *app, gpointer data) {
     gtk_widget_set_valign(v->label, GTK_ALIGN_START);
     gtk_widget_set_margin_top(v->label, 10);
     gtk_widget_set_margin_end(v->label, 14);
+    GtkAdjustment *hadj = gtk_scrolled_window_get_hadjustment(GTK_SCROLLED_WINDOW(v->scroller));
+    GtkAdjustment *vadj = gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(v->scroller));
+    g_signal_connect(hadj, "notify::page-size", G_CALLBACK(on_view_resize), v);
+    g_signal_connect(vadj, "notify::page-size", G_CALLBACK(on_view_resize), v);
     GtkWidget *overlay = gtk_overlay_new();
     gtk_overlay_set_child(GTK_OVERLAY(overlay), v->scroller);
     gtk_overlay_add_overlay(GTK_OVERLAY(overlay), v->label);
